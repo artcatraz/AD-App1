@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Außendienst – DR-II Erfassung</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <meta name="theme-color" content="#111827" />
+    <style>
+      html, body, #root { height: 100%; }
+    </style>
+  </head>
+  <body class="bg-zinc-100 text-zinc-900">
+    <div id="root" class="h-full"></div>
+
+    <script type="text/javascript">
+      // Manifest und Service Worker wie bisher
+      (function makeManifest() {
+        function iconDataUrl(size) {
+          const c = document.createElement('canvas');
+          c.width = c.height = size;
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = '#111827';
+          ctx.fillRect(0,0,size,size);
+          ctx.fillStyle = '#f8fafc';
+          ctx.beginPath();
+          ctx.arc(size/2, size/2, size*0.42, 0, Math.PI*2);
+          ctx.fill();
+          ctx.fillStyle = '#111827';
+          ctx.font = `${Math.floor(size*0.28)}px sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('AD', size/2, size/2);
+          return c.toDataURL('image/png');
+        }
+        const manifest = {
+          name: 'Außendienst – DR-II Erfassung',
+          short_name: 'Außendienst',
+          start_url: '.',
+          display: 'standalone',
+          background_color: '#111827',
+          theme_color: '#111827',
+          lang: 'de-DE',
+          icons: [
+            { src: iconDataUrl(192), sizes: '192x192', type: 'image/png' },
+            { src: iconDataUrl(512), sizes: '512x512', type: 'image/png' }
+          ]
+        };
+        const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/manifest+json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('link');
+        link.rel = 'manifest';
+        link.href = url;
+        document.head.appendChild(link);
+      })();
+
+      (function registerSW() {
+        if ('serviceWorker' in navigator) {
+          const swCode = `
+            const CACHE = 'ad-app-v1';
+            const CORE = [ '/', self.location.href ];
+            self.addEventListener('install', e => {
+              e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting()));
+            });
+            self.addEventListener('activate', e => {
+              e.waitUntil(caches.keys().then(keys => Promise.all(keys.map(k => k===CACHE?null:caches.delete(k)))));
+              self.clients.claim();
+            });
+            self.addEventListener('fetch', e => {
+              const url = new URL(e.request.url);
+              if (url.origin === self.location.origin) {
+                e.respondWith(caches.match(e.request).then(r => r || fetch(e.request).then(resp => {
+                  const copy = resp.clone();
+                  caches.open(CACHE).then(c => c.put(e.request, copy));
+                  return resp;
+                })));
+              } else {
+                e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+              }
+            });
+          `;
+          const blob = new Blob([swCode], { type: 'text/javascript' });
+          const swUrl = URL.createObjectURL(blob);
+          navigator.serviceWorker.register(swUrl);
+        }
+      })();
+    </script>
+
+    <script type="text/babel">
+      const { useEffect, useMemo, useState } = React;
+
+      function useLocalStorage(key, initial) {
+        const [state, setState] = useState(() => {
+          try {
+            const raw = localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : initial;
+          } catch { return initial; }
+        });
+        useEffect(() => {
+          localStorage.setItem(key, JSON.stringify(state));
+        }, [key, state]);
+        return [state, setState];
+      }
+
+      async function reverseGeocode(lat, lon) {
+        const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lon}&addressdetails=1`;
+        const resp = await fetch(url, {
+          headers: { 'Accept-Language': 'de-DE', 'User-Agent': 'AD-DRII/1.0 (educational demo)' }
+        });
+        if (!resp.ok) throw new Error('Geocoding fehlgeschlagen');
+        const data = await resp.json();
+        const a = data.address || {};
+        return {
+          display: data.display_name || '',
+          road: a.road || a.pedestrian || a.footway || '',
+          house_number: a.house_number || '',
+          postcode: a.postcode || '',
+          city: a.city || a.town || a.village || a.hamlet || a.municipality || '',
+        };
+      }
+
+      function formatDT(ts) {
+        try { return new Date(ts).toLocaleString('de-DE'); } catch { return ts; }
+      }
+
+      function App() {
+        const [entries, setEntries] = useLocalStorage('ad_entries', []);
+        const [loading, setLoading] = useState(false);
+        const [error, setError] = useState('');
+        const [detail, setDetail] = useState(null);
+        const [showForm, setShowForm] = useState(false);
+        const [formData, setFormData] = useState({ dr: '', name: '', notes: [], customNotes: '' });
+
+        const noteOptions = ["nicht angetroffen", "unbekannt verzogen", "Briefkasten voll"];
+
+        async function saveEntry() {
+          setError('');
+          setLoading(true);
+          try {
+            if (!formData.dr || String(formData.dr).trim() === '') throw new Error('DR-II-Nummer erforderlich');
+
+            const pos = await new Promise((resolve, reject) => {
+              if (!navigator.geolocation) reject(new Error('Geolocation nicht verfügbar'));
+              navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 15000 });
+            });
+            const { latitude: lat, longitude: lon } = pos.coords;
+            let geo = { road: '', house_number: '', postcode: '', city: '', display: '' };
+            try { geo = await reverseGeocode(lat, lon); } catch (e) { }
+
+            const entry = {
+              id: crypto.randomUUID(),
+              ts: Date.now(),
+              dr: formData.dr,
+              name: formData.name,
+              notes: [...formData.notes, formData.customNotes].filter(Boolean).join(', '),
+              location: {
+                lat, lon,
+                road: geo.road, house_number: geo.house_number,
+                postcode: geo.postcode, city: geo.city,
+                display: geo.display
+              }
+            };
+            setEntries(prev => [entry, ...prev]);
+            setFormData({ dr: '', name: '', notes: [], customNotes: '' });
+            setShowForm(false);
+          } catch (e) {
+            setError(e.message || 'Fehler bei der Erfassung');
+          } finally {
+            setLoading(false);
+          }
+        }
+
+        function remove(id) {
+          if (!confirm('Eintrag wirklich löschen?')) return;
+          setEntries(prev => prev.filter(e => e.id !== id));
+        }
+
+        const list = useMemo(() => entries, [entries]);
+
+        return (
+          <div className="h-full max-w-3xl mx-auto p-4 flex flex-col gap-4">
+            <header className="sticky top-0 z-10 bg-zinc-100/80 backdrop-blur border-b border-zinc-200 py-3">
+              <div className="flex items-center justify-between">
+                <h1 className="text-xl font-semibold">Außendienst – DR-II Erfassung</h1>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => setShowForm(true)} disabled={loading}
+                    className="px-4 py-2 rounded-2xl bg-black text-white shadow hover:opacity-90 disabled:opacity-50">
+                    {loading ? 'Erfasse…' : 'Neuer Eintrag'}
+                  </button>
+                </div>
+              </div>
+              {error && <p className="text-sm text-red-600 mt-2">{error}</p>}
+            </header>
+
+            <main className="flex-1">
+              {showForm && (
+                <div className="bg-white rounded-2xl shadow p-4 border border-zinc-200 mb-4 space-y-3">
+                  <div>
+                    <label className="block text-sm font-medium mb-1">DR-II-Nummer</label>
+                    <input type="tel" inputMode="numeric" pattern="[0-9]*" autoFocus
+                      value={formData.dr}
+                      onChange={e => setFormData({...formData, dr: e.target.value})}
+                      className="w-full px-3 py-2 border rounded-xl" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-1">Name (optional)</label>
+                    <input type="text" value={formData.name}
+                      onChange={e => setFormData({...formData, name: e.target.value})}
+                      className="w-full px-3 py-2 border rounded-xl" />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-1">Notizen / Optionen</label>
+                    <div className="flex flex-col gap-1">
+                      {noteOptions.map(opt => (
+                        <label key={opt} className="inline-flex items-center gap-2">
+                          <input type="checkbox" checked={formData.notes.includes(opt)}
+                            onChange={e => {
+                              const checked = e.target.checked;
+                              setFormData(prev => ({
+                                ...prev,
+                                notes: checked ? [...prev.notes, opt] : prev.notes.filter(n => n!==opt)
+                              }));
+                            }} />
+                          {opt}
+                        </label>
+                      ))}
+                      <input type="text" placeholder="Weitere Notizen…" value={formData.customNotes}
+                        onChange={e => setFormData({...formData, customNotes: e.target.value})}
+                        className="w-full px-3 py-2 border rounded-xl mt-1" />
+                    </div>
+                  </div>
+                  <div className="flex gap-2 justify-end">
+                    <button onClick={() => setShowForm(false)} className="px-4 py-2 rounded-xl border">Abbrechen</button>
+                    <button onClick={saveEntry} className="px-4 py-2 rounded-xl bg-black text-white">Speichern</button>
+                  </div>
+                </div>
+              )}
+
+              {list.length === 0 ? (
+                <div className="mt-16 text-center text-zinc-500">
+                  <p className="mb-4">Noch keine Einträge.</p>
+                  <p className="text-sm">Klicke auf <span className="font-medium">„Neuer Eintrag“</span>,
+                    um DR-II, Name, Notizen und aktuellen Standort zu speichern.</p>
+                </div>
+              ) : (
+                <ul className="space-y-3">
+                  {list.map(e => (
+                    <li key={e.id} className="bg-white rounded-2xl shadow p-4 border border-zinc-200">
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <div className="text-sm text-zinc-500">{formatDT(e.ts)}</div>
+                          <div className="font-medium mt-1">DR-II: {e.dr}</div>
+                          {e.name && <div className="text-sm">Name: {e.name}</div>}
+                          {e.notes && <div className="text-sm text-zinc-700 mt-1">Notizen: {e.notes}</div>}
+                          <div className="text-sm text-zinc-700 mt-1">
+                            {e.location.road || e.location.house_number || e.location.city || e.location.postcode ? (
+                              <span>
+                                {e.location.road} {e.location.house_number}, {e.location.postcode} {e.location.city}
+                              </span>
+                            ) : (
+                              <span>Koordinaten: {e.location.lat.toFixed(5)}, {e.location.lon.toFixed(5)}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex gap-2 shrink-0">
+                          <button onClick={() => setDetail(e)} className="px-3 py-2 rounded-xl border">Details</button>
+                          <button onClick={() => remove(e.id)} className="px-3 py-2 rounded-xl border border-red-300 text-red-700">Löschen</button>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </main>
+
+            <footer className="py-6 text-center text-xs text-zinc-400">
+              Lokal gespeichert • PWA-fähig • OSM/Nominatim für Geocoding
+            </footer>
+
+            {detail && (
+              <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center p-4" onClick={() => setDetail(null)}>
+                <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg" onClick={e => e.stopPropagation()}>
+                  <div className="p-4 border-b">
+                    <div className="text-sm text-zinc-500">{formatDT(detail.ts)}</div>
+                    <div className="text-lg font-semibold">DR-II: {detail.dr}</div>
+                  </div>
+                  <div className="p-4 space-y-3">
+                    {detail.name && <div><div className="text-xs uppercase text-zinc-500">Name</div><div>{detail.name}</div></div>}
+                    {detail.notes && <div><div className="text-xs uppercase text-zinc-500">Notizen</div><div className="whitespace-pre-wrap">{detail.notes}</div></div>}
+                    <div>
+                      <div className="text-xs uppercase text-zinc-500">Standort</div>
+                      <div className="text-sm">
+                        {detail.location.display || `${detail.location.road} ${detail.location.house_number}, ${detail.location.postcode} ${detail.location.city}`}
+                      </div>
+                      <div className="text-xs text-zinc-500">Lat/Lon: {detail.location.lat}, {detail.location.lon}</div>
+                    </div>
+                  </div>
+                  <div className="p-4 border-t flex justify-end">
+                    <button className="px-4 py-2 rounded-xl border" onClick={() => setDetail(null)}>Schließen</button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      const root = ReactDOM.createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
